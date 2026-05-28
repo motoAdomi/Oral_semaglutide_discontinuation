@@ -1,0 +1,1660 @@
+---
+title: "Oral semaglutide discotinuation"
+output: html_document
+date: "2026-05-26"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# library
+```{r}
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(data.table)
+library(ggplot2)
+library(zoo)
+library(lubridate)
+library(tableone)
+library(readr)
+library(tibble)
+library(arrow)
+library(parallel)
+library(geepack)
+library(survival)
+library(survminer)
+library(survey)
+```
+
+```{r}
+
+## This RMD provides code for (1) identification of discontinuation and create KM plot, (2) create table one, (3) censoring model, (4) cloning and treatment deviation model, (5) risk estimation for composite outcome via bootstrapping
+
+```
+
+
+## 1. check discontinuation: KM plot
+```{r}
+rm(list = ls())
+gc()
+gc()
+
+first_elig_6months <- fread("data/eligible_cohort.csv")
+
+first_elig_6months[, index_month_date := as.yearmon(monthly, "%Y/%m")]
+first_elig_6months[, window_end := index_month_date + 1]
+first_elig_6months <- first_elig_6months[, .(kojin_id, index_month_date, window_end,
+                                             observable_end_ym, observable_end_date)]
+
+dat_glp1_oral <- fread("data/oral_glp1_dispensing.csv")
+dat_glp1_oral[, dispensing_ym := as.yearmon(dispensing_ymd)]
+
+setkey(first_elig_6months, kojin_id, index_month_date, window_end)
+setkey(dat_glp1_oral, kojin_id, dispensing_ym)
+
+glp1_oral_dispense_12months <- dat_glp1_oral[
+  first_elig_6months,
+  on = .(kojin_id, dispensing_ym >= index_month_date, dispensing_ym <= window_end),
+  nomatch = 0
+]
+glp1_oral_dispense_12months[, dispensing_ym:= NULL]
+glp1_oral_dispense_12months[, dispensing_ym.1:= NULL]
+
+setorder(glp1_oral_dispense_12months, kojin_id, dispensing_ymd)
+fwrite(glp1_oral_dispense_12months, "data/dispensing_12months.csv")
+
+DT <- copy(glp1_oral_dispense_12months)
+DT[, dispensing_ymd := as.IDate(dispensing_ymd)]
+
+DT[
+  , obs_end_date := as.IDate(as.Date(as.yearmon(as.character(observable_end_ym), "%Y/%m"), frac = 1))
+]
+
+gap_days <- 30L
+DT[, `:=`(
+  end_of_supply = dispensing_ymd + kaisuu,
+  end_of_gap    = dispensing_ymd + kaisuu + gap_days
+)]
+
+DT[, next_dispensing := shift(dispensing_ymd, type = "lead"), by = kojin_id]
+DT[, discontinuing_uncens := is.na(next_dispensing) | next_dispensing > end_of_gap]
+initiation_dates <- DT[, .(initiation_date = min(dispensing_ymd, na.rm = TRUE)), by = kojin_id]
+
+discont_rows  <- DT[discontinuing_uncens == TRUE, .SD[1L], by = kojin_id]
+discont_dates <- discont_rows[, .(kojin_id, discontinuation_date = end_of_gap)]
+
+obs_end_per_pt <- DT[
+  , .(obs_end_date =
+        if (all(is.na(obs_end_date))) as.IDate(NA)
+        else max(obs_end_date, na.rm = TRUE)),
+  by = kojin_id
+]
+
+res <- merge(initiation_dates, discont_dates, by = "kojin_id", all = TRUE)
+res <- merge(res, obs_end_per_pt, by = "kojin_id", all = TRUE)
+res[, fu_start := as.IDate(as.Date(as.yearmon(initiation_date) + 1/12))]
+
+ym_index <- function(d) as.integer(format(d, "%Y"))*12L + as.integer(format(d, "%m"))
+
+res[, discontinue_index := fifelse(
+  is.na(discontinuation_date) | is.na(fu_start),
+  NA_integer_,
+  ym_index(discontinuation_date) - ym_index(fu_start) + 1L
+)]
+
+res[, disenroll_index := fifelse(
+  is.na(obs_end_date) | is.na(fu_start),
+  NA_integer_,
+  ym_index(obs_end_date) - ym_index(fu_start) + 1L
+)]
+
+res[, duration_days := as.integer(discontinuation_date - initiation_date)]
+fwrite(res, "data/discontinuation_dates.csv")
+
+
+res[, fu_end_12mo := as.IDate((as.Date(fu_start) %m+% months(12)) - days(1))]
+res[, censor_date := pmin(obs_end_date, fu_end_12mo, na.rm = TRUE)]
+res[, event := as.integer(!is.na(discontinuation_date) & (discontinuation_date <= censor_date))]
+res[, end_date := fifelse(event == 1L, discontinuation_date, censor_date)]
+res[, time_days := as.integer(end_date - fu_start)]
+kmDT <- res[!is.na(time_days) & time_days >= 0L]
+
+fit <- survfit(Surv(time_days, event) ~ 1, data = kmDT)
+
+p <- ggsurvplot(
+  fit,
+  fun        = "event",       
+  conf.int   = TRUE,
+  xlim       = c(0, 365),     
+  break.x.by = 30,            
+  xlab       = "Days since follow-up start",
+  ylab       = "Discontinuation incidence",
+  risk.table = TRUE,
+  fontsize = 5,
+  risk.table.fontsize = 3,
+  title = "KM curve for treatment discontinuation (30-day gap period)",
+  ggtheme    = theme_minimal()
+)
+print(p)
+
+png("output/discontinuation_km_curve.png"
+    , width = 3200, height = 2400, res = 600)
+print(p)
+dev.off()
+
+```
+
+
+## 2. Crude Table one
+```{r}
+rm(list = ls())
+dat <- fread("data/cohort_baseline_cfi.csv")
+
+vars <- setdiff(names(dat), c("kojin_id", "initiation_date", "discontinuation_date",
+                "duration_days", "cont_3m", "cont_6m", "cont_12m",
+                "init_month", "start_m", "end_m", "birth_ym", "observable_start_ym", "observable_end_ym",
+                "shibou_flg", "shibou_flg_riyouka", "shikaku_end_ym", "shikaku_shutoku_jiyu_code_lg",
+                "shikaku_soushitsu_jiyu_code_lg", "shikaku_soushitsu_jiyu_code_so", "birth_date", 
+                "obs_end_date", "fu_start", "discontinue_index", "disenroll_index",
+                "prior_1m", "monthly", "dm_diag_oldest", "elig_dm" ,"elig_age", "age", "elig_age_50", 
+                "monthly_date", "window_6m_start", "window_6m_end", "elig_glp1_oral", 
+                "exp_glp1_nyugaikbn_flg", "exp_glp1_nyugaikbn_flg_all", "exp_glp1_oral_nyugaikbn_flg",
+                "exp_glp1_oral_nyugaikbn_flg_all", "flag_nyugai_1m", "prior_3m", "flag_nyugai_3m", "prior_6m",
+                "flag_nyugai_6m", "observable_end_date", "observe_end_init_month",
+                "i.birth_ym", "hf_inpt", "stroke_inpt", "ihd_inpt", "cvd_all_inpt",
+                "rx_anticoagulant", "rx_antiplatelet",  "rx_nitrate",  "rx_lipid",  "rx_rasi",  
+                "rx_diuretic",  "rx_ccb", "rx_beta",  "rx_insulin",  "rx_other_oad",  "rx_big",
+                "rx_su",  "rx_alpha",  "rx_dpp4",   "rx_thia",  "rx_sglt2", "rx_glp1_injection",
+                "dx_acute_coronary_syndrome",  "dx_asthma",  "dx_atrial_fib",  "dx_cancer",  "dx_copd",
+                "dx_fracture",  "dx_heart_failure",  "dx_hypertension",  "dx_other_arrhythmia",  "dx_other_cerebrovascular_dis",
+                "dx_other_ischemic_heart_dis",  "dx_peripheral_vascular_dis",  "dx_stroke",  "dx_valve_dis",  "dx_venous_thromboembolism",
+                "dx_dementia", "dx_depression", "dx_bipolar", "dx_schizophrenia", 
+                "rx_antipsychotic", "rx_anxiolytic", "rx_hypnotic_sedative", "rx_antidepressant",
+                "rx_anti_dementia", "iryokikan_no",
+                "dx_esrd_6m", "dx_t1dm_6m", "dx_men2_6m", "dx_panc_6m",
+                "flg_nyugai", "acute_panc_inpt", "biliary_inpt", "bowel_obstruction_inpt",
+                "gastroparesis_inpt", "gi_ae_comp", "dx_ckd"))
+
+catvars <- setdiff(vars, c("age_years", "cfi_6m"))
+dat$age_group <- as.factor(dat$age_group)
+dat$age_group <- factor(dat$age_group, 
+                          levels = c(1, 2, 3, 4), 
+                          labels = c("50-59 years old", "60-69 years old", "70-79 years old", "80 years and older"))
+
+dat$chiiki_code <- as.factor(dat$chiiki_code)
+dat$chiiki_code <- factor(dat$chiiki_code,
+                          levels = c(1,2,3,4,5,6,7,8,9),
+                          labels = c("Hokkaido / Tohoku", "Minami-Kanto", "Kita-Kanto / Koshinetsu",
+                                     "Hokuriku", "Tokai", "Kinki", "Chugoku", "Shikoku", "Kyushu"))
+
+attr(dat$sex_code, "label")          <- "female"
+attr(dat$dx_ckd_6m, "label")            <- "CKD"
+attr(dat$dx_esrd_6m, "label")           <- "ESRD"
+attr(dat$dispensed_su_6m, "label")   <- "Sulfonylurea"
+attr(dat$dispensed_big_6m, "label")  <- "Biguanide"
+attr(dat$elig_glp1, "label") <- "GLP-1 RA injectable"
+attr(dat$dispensed_alpha_6m, "label")   <- "Alphaglucosidase inhibitor"
+attr(dat$dispensed_sglt2_6m, "label")   <- "SGLT2 inhibitor"
+attr(dat$dispensed_dpp4_6m, "label")   <- "DPP4 inhibitor"
+attr(dat$dispensed_thia_6m, "label")   <- "Thiazolidine"
+attr(dat$dispensed_insulin_6m, "label")   <- "Insulin"
+attr(dat$dispensed_rasi_6m, "label")   <- "RAS inhibitor"
+attr(dat$dispensed_nitrate_6m, "label")   <- "Nitrate"
+attr(dat$dispensed_lipid_6m, "label")   <- "Lipid lowering medication"
+attr(dat$dispensed_diuretic_6m, "label")   <- "Diuretic"
+attr(dat$dispensed_ccb_6m, "label")   <- "Calcium channel blocker"
+attr(dat$dispensed_beta_6m, "label")   <- "Beta blocker"
+attr(dat$dispensed_antiplatelet_6m, "label")   <- "Antiplatelet"
+attr(dat$dispensed_anticoagulant_6m, "label")   <- "Anticoagulant"
+attr(dat$dx_acute_coronary_syndrome_6m, "label")   <- "Acute coronary syndrome"
+attr(dat$dx_asthma_6m, "label")   <- "Asthna"
+attr(dat$dx_atrial_fib_6m, "label")   <- "Atrial fibrillation"
+attr(dat$dx_cancer_6m, "label")   <- "Cancer"
+attr(dat$dx_copd_6m, "label")   <- "COPD"
+attr(dat$dx_fracture_6m, "label")   <- "Fracture"
+attr(dat$dx_heart_failure_6m, "label")   <- "Heart Failure"
+attr(dat$dx_hypertension_6m, "label")   <- "Hypertension"
+attr(dat$dx_other_arrhythmia_6m, "label")   <- "Other arrhythmia"
+attr(dat$dx_other_cerebrovascular_dis_6m, "label")   <- "Other cerebrovascular disease"
+attr(dat$dx_other_ischemic_heart_dis_6m, "label")   <- "Other ischemic heart disease"
+attr(dat$dx_peripheral_vascular_dis_6m, "label")   <- "Peripheral vascular disease"
+attr(dat$dx_stroke_6m, "label")   <- "Stroke"
+attr(dat$dx_valve_dis_6m, "label")   <- "Valve disorder"
+attr(dat$dx_venous_thromboembolism_6m, "label")   <- "Venous thromboembolism"
+
+attr(dat$dx_dementia_6m, "label")   <- "Dementia"
+attr(dat$dx_depression_6m, "label")   <- "Depression"
+attr(dat$dx_bipolar_6m, "label")   <- "Bipolar disorder"
+attr(dat$dx_schizophrenia_6m, "label")   <- "Schizophrenia and related psychoses"
+attr(dat$dispensed_antipsychotic_6m, "label")   <- "Antipsychotic"
+attr(dat$dispensed_anxiolytic_6m, "label")   <- "Anxiolytic"
+attr(dat$dispensed_hypnotic_sedative_6m, "label")   <- "Hypnotic/sedative"
+attr(dat$dispensed_antidepressant_6m, "label")   <- "Antidepressant"
+attr(dat$dispensed_anti_dementia_6m, "label")   <- "Anti-dementia drug"
+attr(dat$cfi_6m, "label")   <- "Claims-based frailty index"
+attr(dat$cfi_6m_cat, "label")   <- "Claims-based frailty index category"
+
+attr(dat$facility_size, "label")   <- "Hospital bed size category"
+
+tab_0m <- CreateTableOne(vars = vars, 
+                       #NULL, 
+                       data = dat, 
+                       factorVars = catvars,
+                       smd = T)
+
+tab_0m_mat <- print(
+  tab_0m,
+  varLabels = T,
+  catDigits = 1,
+  contDigits = 1,
+  formatOptions = list(big.mark = ","),
+  noSpaces = TRUE,
+  test = F,
+  smd = TRUE,
+  printToggle = FALSE 
+)
+
+tab_0m_df <- as.data.frame(tab_0m_mat)
+tab_0m_df <- rownames_to_column(tab_0m_df, var = "Variable")
+
+write_csv(
+  tab_0m_df,
+  "output/table_one.csv"
+)
+
+```
+
+
+## 3. long formatting
+```{r}
+rm(list = ls())
+gc()
+
+# one row per person data file
+dat <- fread("data/cohort_with_indices.csv")
+
+idx <- dat[, .(kojin_id, baseline_date)]
+
+global_min <- as.IDate(min(idx$baseline_date, na.rm = TRUE))
+global_max <- as.IDate(max(idx$baseline_date, na.rm = TRUE)) + 730L
+
+con <- dbConnect(duckdb(), dbdir=":memory:", read_only=FALSE)
+
+duckdb::duckdb_register(con, "idx", idx)
+
+big_csv <- "data/monthly_panel_raw.csv"
+
+sql <- glue::glue("
+WITH pm AS (
+  SELECT
+    TRY_CAST(kojin_id AS BIGINT)   AS kojin_id,
+    TRY_CAST(monthly_date AS DATE) AS monthly_date,
+    monthly,
+--    COLUMNS('^rx_.*'),
+    COLUMNS('^dx_.*'),
+    hf_inpt,
+    stroke_inpt,
+    ihd_inpt,
+    cvd_all_inpt
+  FROM read_csv_auto('{big_csv}', header=TRUE)
+  WHERE TRY_CAST(monthly_date AS DATE) >= DATE '{format(global_min, '%Y-%m-%d')}'
+    AND TRY_CAST(monthly_date AS DATE) <= DATE '{format(global_max, '%Y-%m-%d')}'
+),
+panel AS (
+  SELECT p.*, i.baseline_date
+  FROM pm p
+  JOIN idx i USING (kojin_id)
+  WHERE p.monthly_date >= i.baseline_date  
+    AND p.monthly_date <= i.baseline_date + INTERVAL 24 MONTH
+)
+SELECT * FROM panel
+")
+
+panel <- as.data.table(dbGetQuery(con, sql))
+panel <- panel[, !grepl("^dx_.*_6m$", names(panel)), with = FALSE]
+dbDisconnect(con, shutdown = TRUE)
+
+panel[, fu_month := as.integer((as.integer(format(monthly_date, "%Y")) - as.integer(format(baseline_date, "%Y"))) * 12L +
+                               (as.integer(format(monthly_date, "%m")) - as.integer(format(baseline_date, "%m"))))]
+setorder(panel, kojin_id, fu_month)
+
+
+keep_from_dat <- c("kojin_id", "discontinue_index", "disenroll_index", "death_m", "shibou_flg_riyouka", "out_m", "elig_glp1", 
+                   grep("^dispensed_", names(dat), value=TRUE),
+                   grep("^dx_.*_6m$", names(dat), value=TRUE))
+panel <- merge(panel, dat[, ..keep_from_dat], by="kojin_id", all.x=TRUE)
+names(panel)
+
+panel[, `:=`(
+  discontinue   = as.integer(!is.na(discontinue_index) & fu_month == discontinue_index),
+  disenrollment = as.integer(!is.na(disenroll_index)   & fu_month == disenroll_index),
+  death         = as.integer(!is.na(death_m)           & fu_month == death_m)
+)]
+
+dx_base <- grep("^dx_.*_6m$", names(panel), value = TRUE)
+dx_roots <- sub("_6m$", "", dx_base)
+dx_roots <- dx_roots[dx_roots %in% names(panel)]
+
+for (root in dx_roots) {
+  base_col <- paste0(root, "_6m")   
+  mon_col  <- root                  
+
+  out_col  <- sub("^dx_", "", root) 
+
+  panel[, (out_col) := {
+    b <- as.integer(get(base_col))
+    m <- as.integer(replace(get(mon_col), is.na(get(mon_col)), 0L)) 
+
+    prev_any <- shift(cummax(m), 1L, fill = 0L)
+
+    val <- ifelse(fu_month == 0L, b,
+                  as.integer((b == 1L) | (prev_any == 1L)))
+    as.integer(cummax(val)) 
+  }, by = kojin_id]
+}
+
+names(panel)
+
+panel[, dispensed_glp1_injection_6m := 1L - as.integer(elig_glp1)]
+
+drop <- c(dx_base, dx_roots)
+panel[, (drop) := NULL]
+
+fwrite(panel, "data/panel_before_cloning.csv")
+```
+
+
+## 4. censoring model for disenroll
+```{r}
+rm(list = ls())
+panel <- fread("data/panel_before_cloning.csv")
+
+panel <- panel[panel$fu_month>0,]
+panel <- panel[panel$shibou_flg_riyouka==1,]
+
+ARMS <- c(0L, 3L, 6L, 12L)
+MAX_FU <- 24L
+TV_BASES <- c(
+  "hypertension",
+  "fracture","venous_thromboembolism","asthma","copd",
+  "peripheral_vascular_dis","other_arrhythmia","atrial_fib",
+  "other_cerebrovascular_dis","stroke","heart_failure",
+  "valve_dis","other_ischemic_heart_dis","acute_coronary_syndrome",
+  "ckd", "dementia", "depression", "bipolar", "schizophrenia"
+)
+clip_prob <- function(p, eps=1e-8) pmin(pmax(p, eps), 1 - eps)
+
+panel[, k_stop_dis := pmin(disenroll_index, fifelse(is.na(death_m), Inf, death_m), 
+                           fifelse(is.na(out_m), Inf, out_m), MAX_FU)]
+
+panel[, dis_this_month := as.integer(
+  !is.na(disenroll_index) & 
+  fu_month == disenroll_index &   
+  fu_month <= MAX_FU &            
+  (is.na(out_m) | disenroll_index < out_m) &
+  (is.na(death_m) | disenroll_index < death_m)
+)]
+
+dis_data <- panel[, .SD[cumsum(dis_this_month) <= 1L & fu_month <= k_stop_dis], by = kojin_id]
+
+sum((dis_data$disenroll_index==dis_data$out_m | dis_data$disenroll_index==dis_data$death_m) & 
+      dis_data$fu_month ==dis_data$k_stop_dis & 
+      dis_data$dis_this_month==1, na.rm = T)
+
+dat <- fread("data/cohort_with_indices.csv")
+dat[, calendar_year := as.integer(substr(monthly, 1, 4))]
+dat[, calendar_year := as.factor(calendar_year)]
+
+dat$age_years_sq <- dat$age_years^2
+dat$female <- ifelse(dat$sex_code==2, 1, 0)
+dis_data$fu_month_sqr <- dis_data$fu_month^2
+
+dis_data <- left_join(dis_data, dat, by = "kojin_id")
+tv_in_dis <- intersect(TV_BASES, names(dis_data))
+
+BASELINE_VARS <- setdiff(names(dis_data), 
+                         c(tv_in_dis,"kojin_id", "monthly_date", "monthly",
+                           "hf_inpt", "stroke_inpt", "ihd_inpt", "cvd_all_inpt",
+                           "baseline_date", "fu_month", "discontinue_index", 
+                           "disenroll_index", "death_m", "shibou_flg_riyouka",
+                           "out_m", "elig_glp1", "discontinue", "disenrollment",
+                           "death", "k_stop_dis", "dis_this_month", "age_group", "cancer",
+                           "sex_code", "esrd", "cfi_6m"
+                           , "calendar_year" 
+                           ))
+
+dis_denom_rhs <- c("fu_month", "fu_month_sqr", BASELINE_VARS, tv_in_dis)
+dis_num_rhs   <- c("fu_month", "fu_month_sqr")
+
+dis_form_denom <- as.formula(paste("dis_this_month ~", paste(dis_denom_rhs, collapse=" + ")))
+dis_form_num   <- as.formula(paste("dis_this_month ~", paste(dis_num_rhs,   collapse=" + ")))
+
+dis_denom <- glm(dis_form_denom, family = binomial(), data = dis_data)
+dis_num   <- glm(dis_form_num,   family = binomial(), data = dis_data)
+summary(dis_denom)
+summary(dis_num)
+
+sink("output/disenroll_denom_model.txt")
+cat("=== Discontinuation Denominator Model ===\n\n")
+print(summary(dis_denom))
+sink()
+
+sink("output/disenroll_num_model.txt")
+cat("=== Discontinuation Numerator Model ===\n\n")
+print(summary(dis_num))
+sink()
+
+dis_data[, phat_denom := predict(dis_denom, newdata=.SD, type="response")]
+dis_data[, phat_num   := predict(dis_num,   newdata=.SD, type="response")]
+
+setorder(dis_data, kojin_id, fu_month)
+dis_data[, Gdis_denom := cumprod(1 - clip_prob(phat_denom)), by = kojin_id]
+dis_data[, Gdis_num   := cumprod(1 - clip_prob(phat_num)),   by = kojin_id]
+dis_data[, sw_dis     := Gdis_num / pmax(Gdis_denom, 1e-12)]
+
+dis_data[1:100, c("fu_month","k_stop_dis", "dis_this_month", "out_m", "death_m",
+                  "phat_denom", "Gdis_denom", "phat_num", "Gdis_num", "sw_dis")]
+
+summary(dis_data$sw_dis)
+
+arms_dt <- data.table(arm = ARMS)
+both <- rbindlist(
+  lapply(ARMS, function(a) { tmp <- copy(panel); tmp[, arm := a]; tmp }),
+  use.names = TRUE, fill = TRUE
+)
+
+both <- merge(both, dis_data[, .(kojin_id, fu_month, sw_dis)], by = c("kojin_id","fu_month"), all.x = TRUE)
+fwrite(both, "data/panel_disenroll_weight.csv")
+
+```
+
+
+## 5. censoring model for deviation
+```{r}
+rm(list = ls())
+
+ARMS <- c(0L, 3L, 6L, 12L)
+MAX_FU <- 12L
+TV_BASES <- c(
+  "hypertension",
+  "fracture","venous_thromboembolism","asthma","copd",
+  "peripheral_vascular_dis","other_arrhythmia","atrial_fib",
+  "other_cerebrovascular_dis","stroke","heart_failure",
+  "valve_dis","other_ischemic_heart_dis","acute_coronary_syndrome",
+  "ckd", "dementia", "depression", "bipolar",
+  "schizophrenia"
+  )
+clip_prob <- function(p, eps=1e-8) pmin(pmax(p, eps), 1 - eps)
+
+both <- fread("data/panel_disenroll_weight.csv")
+
+both[, k_stop_dev := pmin(
+  disenroll_index,
+  fifelse(is.na(death_m), Inf, death_m), 
+  fifelse(is.na(out_m), Inf, out_m),
+  MAX_FU
+)]
+
+both[, first_dev_k := fifelse(arm == 0L | discontinue_index > arm, Inf, discontinue_index)]
+both$fu_month_sqr <- both$fu_month^2
+both_full <- copy(both)
+
+both[, dev_this_month := as.integer(
+  is.finite(first_dev_k) &
+  fu_month == first_dev_k &
+  fu_month <= MAX_FU &     
+  (is.na(death_m)  | fu_month < death_m) &
+  (is.na(out_m)  | fu_month < out_m) &
+  (   fu_month <= disenroll_index)        
+)]
+
+dev_data <- both[
+  ,
+  .SD[ rleid(fifelse(dev_this_month %in% c(0L,1L), dev_this_month, 0L)) <= 2L &
+       fu_month <= k_stop_dev ],
+  by = .(kojin_id, arm)
+]
+
+dat <- fread("data/cohort_with_indices.csv")
+dat[, calendar_year := as.integer(substr(monthly, 1, 4))]
+dat[, calendar_year := as.factor(calendar_year)]
+dat$age_years_sq <- dat$age_years^2
+dat$female <- ifelse(dat$sex_code==2, 1, 0)
+
+
+both <- left_join(both, dat, by = "kojin_id")
+tv_in_dis <- intersect(TV_BASES, names(both))
+
+BASELINE_VARS <- setdiff(names(both), 
+                         c(tv_in_dis,"kojin_id", "monthly_date", "monthly",
+                           "hf_inpt", "stroke_inpt", "ihd_inpt", "cvd_all_inpt",
+                           "baseline_date", "fu_month", "discontinue_index", 
+                           "disenroll_index", "death_m", "shibou_flg_riyouka",
+                           "out_m", "elig_glp1", "discontinue", "disenrollment",
+                           "death", "k_stop_dis", "dis_this_month", "age_group", "cancer",
+                           "sex_code", "arm", "sw_dis", "k_stop_dev", "first_dev_k",
+                           "dev_this_month", "esrd", "cfi_6m", "sw_dis"
+                           , "calendar_year" ))
+
+dev_base <- both[fu_month >= 1L & fu_month <= k_stop_dev]
+
+setDT(dev_base); setorder(dev_base, kojin_id, arm, fu_month)
+MAX_FU <- 12L
+
+# treatment deviation pattern check for each strategy
+first_dev <- unique(dev_base[, .(kojin_id, arm, first_dev_k, k_stop_dev)])
+first_dev[, eff_dev_k := fifelse(
+  is.finite(first_dev_k) & first_dev_k >= 1L & first_dev_k <= k_stop_dev,
+  first_dev_k,
+  Inf
+)]
+
+first_dev[, bucket := fifelse(
+  is.finite(eff_dev_k) & eff_dev_k >= 1L & eff_dev_k <= MAX_FU,
+  as.character(eff_dev_k),
+  "NoDeviation"
+)]
+
+dist_first <- first_dev[, .(N = .N), by = .(arm, bucket)]
+dist_first[, N_arm := sum(N), by = arm]
+dist_first[, prop := N / N_arm]
+dist_first[, prop_pct := 100 * prop]
+
+lev <- c(as.character(1:MAX_FU), "NoDeviation")
+dist_first[, bucket := factor(bucket, levels = lev, ordered = TRUE)]
+setorder(dist_first, arm, bucket)
+
+dist_first[, fu_month := suppressWarnings(as.integer(as.character(bucket)))]
+dist_first[]
+
+
+den_rhs <- c("fu_month","fu_month_sqr", BASELINE_VARS, tv_in_dis)   # full
+num_rhs <- c("fu_month","fu_month_sqr")                              # stabilizer
+form_denom <- as.formula(paste("dev_this_month ~", paste(den_rhs, collapse=" + ")))
+form_num   <- as.formula(paste("dev_this_month ~", paste(num_rhs, collapse=" + ")))
+clip_prob <- function(p, eps=1e-8) pmin(pmax(p, eps), 1 - eps)
+
+arm_results <- vector("list", length(ARMS))
+names(arm_results) <- paste0("arm_", ARMS)
+
+for (i in seq_along(ARMS)) {
+  a <- ARMS[i]
+
+  dat_arm <- dev_base[arm == a & fu_month >= 1L & fu_month <= pmin(k_stop_dev, a)]
+  dat_arm <- dat_arm[, .SD[cumsum(dev_this_month) <= 1L], by = kojin_id]
+
+  if (nrow(dat_arm) == 0L || dat_arm[, sum(dev_this_month)] == 0L) {
+    dat_arm[, `:=`(phat_denom = NA_real_, phat_num = NA_real_,
+                   Gdev_denom = NA_real_, Gdev_num = NA_real_, sw_dev = 1)]
+  } else {
+    fit_denom <- glm(form_denom, family = binomial(), data = dat_arm, weights = sw_dis)
+    fit_num   <- glm(form_num,   family = binomial(), data = dat_arm, weights = sw_dis)
+
+    dat_arm[, phat_denom := predict(fit_denom, newdata = .SD, type = "response")]
+    dat_arm[, phat_num   := predict(fit_num,   newdata = .SD, type = "response")]
+    setorder(dat_arm, kojin_id, fu_month)
+    dat_arm[, Gdev_denom := cumprod(1 - clip_prob(phat_denom)), by = kojin_id]
+    dat_arm[, Gdev_num   := cumprod(1 - clip_prob(phat_num)),   by = kojin_id]
+    dat_arm[, sw_dev     := Gdev_num / pmax(Gdev_denom, 1e-12)]
+
+    sink(paste0("output/dev_denom_model_arm", a, ".txt"))
+    cat(sprintf("=== Deviation Denominator Model (arm = %d months) ===\n\n", a))
+    print(summary(fit_denom))
+    sink()
+
+    sink(paste0("output/dev_num_model_arm", a, ".txt"))
+    cat(sprintf("=== Deviation Numerator Model (arm = %d months) ===\n\n", a))
+    print(summary(fit_num))
+    sink()
+
+    cat(sprintf("\n=== Arm %d: Deviation weight diagnostics ===\n", a))
+    cat("N person-months:", nrow(dat_arm), "| N persons:", uniqueN(dat_arm$kojin_id), "\n")
+    cat("N deviations:", sum(dat_arm$dev_this_month, na.rm = TRUE), "\n")
+
+    cat("\nsw_dev distribution:\n")
+    print(summary(dat_arm$sw_dev))
+
+    cat("\nPercentiles:\n")
+    print(round(quantile(dat_arm$sw_dev,
+                         probs = c(0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 0.995, 1),
+                         na.rm = TRUE), 4))
+
+    cat("\nsw_dev by fu_month:\n")
+    print(dat_arm[, .(
+      mean_sw   = round(mean(sw_dev, na.rm = TRUE), 3),
+      median_sw = round(median(sw_dev, na.rm = TRUE), 3),
+      p99_sw    = round(quantile(sw_dev, 0.99, na.rm = TRUE), 3),
+      max_sw    = round(max(sw_dev, na.rm = TRUE), 3),
+      n         = .N
+    ), by = fu_month][order(fu_month)])
+
+    cat("\nN patients with sw_dev > 10:", uniqueN(dat_arm[sw_dev > 10]$kojin_id), "\n")
+    cat("N patients with sw_dev > 50:", uniqueN(dat_arm[sw_dev > 50]$kojin_id), "\n")
+  }
+
+  arm_results[[i]] <- dat_arm
+}
+
+dev_w_all <- rbindlist(arm_results, use.names = TRUE, fill = TRUE)
+both_full <- merge(
+  both_full,
+  dev_w_all[, .(kojin_id, arm, fu_month, sw_dev)],
+  by = c("kojin_id","arm","fu_month"),
+  all.x = TRUE
+)
+
+both_full[, sw_dev := {
+  v <- sw_dev
+  v[fu_month > k_stop_dev] <- NA_real_
+  nafill(v, type = "locf")
+}, by = .(kojin_id, arm)]
+
+both_full[is.na(sw_dev), sw_dev := 1]
+
+fwrite(both_full, "data/panel_final_weights.csv")
+
+```
+
+
+## composite outcome analysis / subgroup analysis
+## 6. outcome model KM
+```{r}
+rm(list = ls())
+
+library(data.table)
+library(dplyr)
+library(survival)
+library(ggplot2)
+library(patchwork)
+
+TRUNCATE_WEIGHTS <- TRUE       
+TRUNC_P          <- 0.999      
+trunc_label      <- if (TRUNCATE_WEIGHTS) "trunc99_9" else "notrunc"
+
+ARMS   <- c(0L, 3L, 6L, 12L)
+MAX_FU <- 24L
+
+dat <- fread("data/cohort_with_indices.csv")
+dat <- dat[, .(kojin_id, sex_code, elig_glp1, cfi_6m_cat, age_years)]
+dat[, glp1_injection_6m := ifelse(elig_glp1 == 1, 0L, 1L)]
+dat[, female            := ifelse(sex_code == 2, 1L, 0L)]
+dat[, age75             := ifelse(age_years >= 75, "ge75", "lt75")]
+dat <- dat[, .(kojin_id, glp1_injection_6m, female, cfi_6m_cat, age75)]
+
+both <- fread("data/panel_final_weights.csv")
+
+both[, comp_event_this_month := as.integer(
+  (fu_month == out_m) |
+    (fu_month == death_m & (is.na(out_m) | death_m < out_m))
+)]
+
+both[, sw_total := sw_dev * sw_dis]
+
+setDT(both)
+setorder(both, kojin_id, arm, fu_month)
+
+both_fit <- both[
+  fu_month >= 1L & fu_month <= MAX_FU &
+    (is.na(death_m)         | fu_month <= death_m) &
+    (is.na(out_m)           | fu_month <= out_m) &
+    (is.na(disenroll_index) | fu_month <= disenroll_index) &
+    (!is.finite(first_dev_k) | fu_month <= first_dev_k)
+]
+
+if (TRUNCATE_WEIGHTS) {
+  caps <- both_fit[
+    ,
+    .(cap_hi = as.numeric(quantile(sw_total, probs = TRUNC_P, na.rm = TRUE))),
+    by = arm
+  ]
+
+  both_fit <- caps[both_fit, on = "arm"]
+  both_fit[, sw_total_used := pmin(sw_total, cap_hi)]
+  both_fit[, cap_hi := NULL]
+} else {
+  both_fit[, sw_total_used := sw_total]
+}
+both_fit[, sw_total_used := pmax(sw_total_used, 1e-12)]
+both_fit <- left_join(both_fit, dat, by = "kojin_id")
+both_fit[is.na(comp_event_this_month), comp_event_this_month := 0L]
+
+
+get_km_grid_comp <- function(df, arms = ARMS, max_fu = MAX_FU) {
+  if (!nrow(df)) return(data.table())
+
+  df[is.na(comp_event_this_month), comp_event_this_month := 0L]
+
+  km_dat <- df[
+    fu_month >= 1L & fu_month <= max_fu,
+    .(
+      time   = max(fu_month),
+      status = as.integer(comp_event_this_month[.N] == 1L),
+      wt     = sw_total_used[.N]
+    ),
+    by = .(kojin_id, arm)
+  ]
+
+  km_list <- lapply(arms, function(a) {
+    d <- km_dat[arm == a]
+    if (!nrow(d)) return(NULL)
+    fit <- survfit(Surv(time, status) ~ 1, data = d, weights = wt)
+    s   <- summary(fit, times = 1:max_fu)
+
+    data.table(
+      fu_month = s$time,
+      surv     = s$surv,
+      cumrisk  = 1 - s$surv,
+      arm      = a
+    )
+  })
+
+  grid <- rbindlist(km_list, use.names = TRUE)
+
+  grid0 <- grid[fu_month == 1,
+                .(arm,
+                  fu_month = 0L,
+                  surv     = 1,
+                  cumrisk  = 0)]
+  rbind(grid, grid0)[order(arm, fu_month)]
+}
+
+grid_comp_all            <- get_km_grid_comp(both_fit)
+grid_comp_female         <- get_km_grid_comp(both_fit[female == 1L])
+grid_comp_male           <- get_km_grid_comp(both_fit[female == 0L])
+grid_comp_glp1inj6m_yes  <- get_km_grid_comp(both_fit[glp1_injection_6m == 1L])
+grid_comp_glp1inj6m_no   <- get_km_grid_comp(both_fit[glp1_injection_6m == 0L])
+grid_comp_robust         <- get_km_grid_comp(both_fit[cfi_6m_cat == "robust"])
+grid_comp_frail          <- get_km_grid_comp(both_fit[cfi_6m_cat == "frail"])
+grid_comp_prefrail       <- get_km_grid_comp(both_fit[cfi_6m_cat == "prefrail"])
+grid_comp_age_lt75 <- get_km_grid_comp(both_fit[age75 == "lt75"])
+grid_comp_age_ge75 <- get_km_grid_comp(both_fit[age75 == "ge75"])
+
+
+make_km_subplot_comp <- function(grid, both_fit_sub, file_suffix) {
+  if (!nrow(grid)) {
+    warning(sprintf("No data for subgroup '%s'; skipping.", file_suffix))
+    return(invisible(NULL))
+  }
+  if (!nrow(both_fit_sub)) {
+    warning(sprintf("No rows in both_fit for subgroup '%s'; skipping.", file_suffix))
+    return(invisible(NULL))
+  }
+
+  risk12 <- grid[fu_month == 12, .(arm, risk_12m = cumrisk)][order(arm)]
+  risk24 <- grid[fu_month == 24, .(arm, risk_24m = cumrisk)][order(arm)]
+
+  cat("\n====", file_suffix, "====\n")
+  cat("12-month risks (composite):\n"); print(risk12)
+  cat("24-month risks (composite):\n"); print(risk24)
+
+  p_main <- ggplot(grid,
+                   aes(x = fu_month, y = cumrisk,
+                       color = factor(arm), group = arm)) +
+    geom_line(linewidth = 1) +
+    geom_point(size = 1.4) +
+    scale_x_continuous(breaks = 0:MAX_FU) +
+    labs(
+      x     = "",
+      y     = "Cumulative incidence (CVD inpatient OR death)",
+      color = "Arm",
+      title = paste0(
+        "Weighted KM: 24-month cumulative incidence of composite outcome by arm",
+        file_suffix, ")"
+      )
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title  = element_text(hjust = 0.5),
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank()
+    )
+
+  risk_tab <- both_fit_sub[
+    fu_month >= 1 & fu_month <= MAX_FU,
+    .(n_risk = uniqueN(kojin_id)),
+    by = .(arm, fu_month)
+  ]
+
+  risk0 <- both_fit_sub[
+    fu_month >= 1 & fu_month <= MAX_FU,
+    .(n_risk = uniqueN(kojin_id)),
+    by = arm
+  ][
+    , fu_month := 0L][]
+
+  risk_tab <- rbind(risk_tab, risk0, use.names = TRUE)[order(arm, fu_month)]
+
+  p_risk <- ggplot(risk_tab, aes(x = fu_month, y = factor(arm))) +
+    geom_text(aes(label = n_risk), size = 3) +
+    scale_x_continuous(breaks = 0:MAX_FU) +
+    labs(x = "Follow-up month", y = "Arm") +
+    theme_minimal() +
+    theme(
+      plot.margin   = margin(t = 0, r = 5, b = 5, l = 5),
+      axis.text.x   = element_text(angle = 0, vjust = 0.5),
+      legend.position = "none"
+    )
+
+  p_combined <- p_main / p_risk + plot_layout(heights = c(3, 1))
+
+  png(
+    filename = sprintf(
+      "output/km_cuminc_composite_%s_%s.png",
+      trunc_label, file_suffix
+    ),
+    width  = 4000,
+    height = 3000,
+    res    = 450
+  )
+  print(p_combined)
+  dev.off()
+}
+
+## Run for each subgroup
+make_km_subplot_comp(grid_comp_all,          both_fit,                           "overall")
+make_km_subplot_comp(grid_comp_female,       both_fit[female == 1L],            "female")
+make_km_subplot_comp(grid_comp_male,         both_fit[female == 0L],            "male")
+make_km_subplot_comp(grid_comp_glp1inj6m_yes, both_fit[glp1_injection_6m == 1L], "glp1inj6m_yes")
+make_km_subplot_comp(grid_comp_glp1inj6m_no,  both_fit[glp1_injection_6m == 0L], "glp1inj6m_no")
+make_km_subplot_comp(grid_comp_robust,       both_fit[cfi_6m_cat == "robust"],  "robust")
+make_km_subplot_comp(grid_comp_frail,        both_fit[cfi_6m_cat == "frail"],   "frail")
+make_km_subplot_comp(grid_comp_prefrail,     both_fit[cfi_6m_cat == "prefrail"],"prefrail")
+make_km_subplot_comp(grid_comp_age_lt75, both_fit[age75 == "lt75"], "age_lt75")
+make_km_subplot_comp(grid_comp_age_ge75, both_fit[age75 == "ge75"], "age_ge75")
+```
+
+
+## 7. Bootstrap prep
+```{r}
+
+library(data.table)
+library(dplyr)
+library(survival)
+
+ARMS       <- c(0L, 3L, 6L, 12L)
+MAX_FU     <- 24L
+MAX_FU_DEV <- 12L
+
+TRUNCATE_WEIGHTS <- TRUE
+TRUNC_P          <- 0.999
+
+TV_BASES <- c(
+  "hypertension",
+  "fracture","venous_thromboembolism","asthma","copd",
+  "peripheral_vascular_dis","other_arrhythmia","atrial_fib",
+  "other_cerebrovascular_dis","stroke","heart_failure",
+  "valve_dis","other_ischemic_heart_dis","acute_coronary_syndrome",
+  "ckd", "dementia", "depression", "bipolar",
+  "schizophrenia"
+)
+
+clip_prob <- function(p, eps = 1e-8) pmin(pmax(p, eps), 1 - eps)
+
+panel0 <- fread("data/panel_before_cloning.csv")
+panel0 <- panel0[fu_month > 0 & shibou_flg_riyouka == 1]
+
+dat0 <- fread("data/cohort_with_indices.csv")
+
+id_vec <- sort(unique(panel0$kojin_id))
+n_id   <- length(id_vec)
+
+one_bootstrap <- function(b) {
+
+  samp_ids <- sample(id_vec, size = n_id, replace = TRUE)
+  map_dt   <- data.table(orig_id = samp_ids,
+                         boot_id = seq_along(samp_ids))
+
+  boot_panel <- merge(
+    panel0,
+    map_dt,
+    by.x = "kojin_id",
+    by.y = "orig_id",
+    allow.cartesian = TRUE
+  )
+  boot_panel[, kojin_id := boot_id]
+  boot_panel[, boot_id := NULL]
+
+  boot_dat <- merge(
+    dat0,
+    map_dt,
+    by.x = "kojin_id",
+    by.y = "orig_id",
+    allow.cartesian = TRUE
+  )
+  boot_dat[, kojin_id := boot_id]
+  boot_dat[, boot_id := NULL]
+  
+  dat_keep_cols <- c("kojin_id", "insurer_shubetsu", "urban_flg", "chiiki_code",
+                     "age_years", "cfi_6m_cat", "facility_size", "sex_code")
+
+  panel <- copy(boot_panel)
+  dat   <- copy(boot_dat)
+
+  panel[, k_stop_dis := pmin(
+    disenroll_index,
+    fifelse(is.na(death_m), Inf, death_m),
+    fifelse(is.na(out_m),   Inf, out_m),
+    MAX_FU
+  )]
+
+  panel[, dis_this_month := as.integer(
+    !is.na(disenroll_index) &
+      fu_month == disenroll_index &
+      fu_month <= MAX_FU &
+      (is.na(out_m)   | disenroll_index < out_m) &
+      (is.na(death_m) | disenroll_index < death_m)
+  )]
+
+  dis_data <- panel[
+    ,
+    .SD[cumsum(dis_this_month) <= 1L & fu_month <= k_stop_dis],
+    by = kojin_id
+  ]
+
+  dat <- dat[, ..dat_keep_cols]
+  dat[, age_years_sq := age_years^2]
+  dat[, female      := ifelse(sex_code == 2, 1L, 0L)]
+  dis_data[, fu_month_sqr := fu_month^2]
+
+  setDT(dis_data)
+  setDT(dat)
+  setkey(dat, kojin_id)
+  dis_data <- dat[dis_data, on = "kojin_id"]
+
+  tv_in_dis <- intersect(TV_BASES, names(dis_data))
+  BASELINE_VARS <- setdiff(
+    names(dis_data),
+    c(tv_in_dis,
+      "kojin_id", "monthly_date", "monthly",
+      "hf_inpt", "stroke_inpt", "ihd_inpt", "cvd_all_inpt",
+      "baseline_date", "fu_month", "discontinue_index", 
+      "disenroll_index", "death_m", "shibou_flg_riyouka", 
+      "out_m", "elig_glp1", "discontinue", "disenrollment",
+      "death", "k_stop_dis", "dis_this_month", "age_group", "cancer",
+      "sex_code", "arm", "sw_dis", "k_stop_dev", "first_dev_k",
+      "dev_this_month", "esrd", "cfi_6m", "sw_dis"
+      , "calendar_year" )
+  )
+
+
+  dis_denom_rhs <- c("fu_month", "fu_month_sqr", BASELINE_VARS, tv_in_dis)
+  dis_num_rhs   <- c("fu_month", "fu_month_sqr")
+
+  dis_form_denom <- as.formula(paste("dis_this_month ~", paste(dis_denom_rhs, collapse = " + ")))
+  dis_form_num   <- as.formula(paste("dis_this_month ~", paste(dis_num_rhs,   collapse = " + ")))
+
+  dis_denom <- glm(dis_form_denom, family = binomial(), data = dis_data)
+  dis_num   <- glm(dis_form_num,   family = binomial(), data = dis_data)
+
+  dis_data[, phat_denom := predict(dis_denom, newdata = .SD, type = "response")]
+  dis_data[, phat_num   := predict(dis_num,   newdata = .SD, type = "response")]
+
+  setorder(dis_data, kojin_id, fu_month)
+  dis_data[, Gdis_denom := cumprod(1 - clip_prob(phat_denom)), by = kojin_id]
+  dis_data[, Gdis_num   := cumprod(1 - clip_prob(phat_num)),   by = kojin_id]
+  dis_data[, sw_dis     := Gdis_num / pmax(Gdis_denom, 1e-12)]
+
+  both <- rbindlist(
+    lapply(ARMS, function(a) {
+      tmp <- copy(panel)
+      tmp[, arm := a]
+      tmp
+    }),
+    use.names = TRUE, fill = TRUE
+  )
+
+  both <- merge(
+    both,
+    dis_data[, .(kojin_id, fu_month, sw_dis)],
+    by = c("kojin_id", "fu_month"),
+    all.x = TRUE
+  )
+
+  both[, k_stop_dev := pmin(
+    disenroll_index,
+    fifelse(is.na(death_m), Inf, death_m),
+    fifelse(is.na(out_m),   Inf, out_m),
+    MAX_FU_DEV
+  )]
+
+  both[, first_dev_k := fifelse(
+    arm == 0L | discontinue_index > arm,
+    Inf,
+    discontinue_index
+  )]
+
+  both[, fu_month_sqr := fu_month^2]
+  both_full <- copy(both)
+
+  both[, dev_this_month := as.integer(
+    is.finite(first_dev_k) &
+      fu_month == first_dev_k &
+      fu_month <= MAX_FU_DEV &
+      (is.na(death_m) | fu_month < death_m) &
+      (is.na(out_m)   | fu_month < out_m) &
+      (fu_month <= disenroll_index)
+  )]
+
+  dev_data <- both[
+    ,
+    .SD[
+      rleid(fifelse(dev_this_month %in% c(0L, 1L),
+                    dev_this_month, 0L)) <= 2L &
+        fu_month <= k_stop_dev
+    ],
+    by = .(kojin_id, arm)
+  ]
+
+  dat_dev <- boot_dat[, ..dat_keep_cols]
+  dat_dev[, age_years_sq := age_years^2]
+  dat_dev[, female      := ifelse(sex_code == 2, 1L, 0L)]
+
+  setDT(both)
+  setDT(dat_dev)
+  setkey(dat_dev, kojin_id)
+  both <- dat_dev[both, on = "kojin_id"]
+  
+  tv_in_dis <- intersect(TV_BASES, names(both))
+
+  BASELINE_VARS <- setdiff(
+    names(both),
+    c(tv_in_dis,
+      "kojin_id", "monthly_date", "monthly",
+      "hf_inpt", "stroke_inpt", "ihd_inpt", "cvd_all_inpt",
+      "baseline_date", "fu_month", "discontinue_index", 
+      "disenroll_index", "death_m", "shibou_flg_riyouka", 
+      "out_m", "elig_glp1", "discontinue", "disenrollment",
+      "death", "k_stop_dis", "dis_this_month", "age_group", "cancer",
+      "sex_code", "arm", "sw_dis", "k_stop_dev", "first_dev_k",
+      "dev_this_month", "esrd", "cfi_6m", "sw_dis"
+      , "calendar_year" )
+  )
+
+  den_rhs <- c("fu_month","fu_month_sqr", BASELINE_VARS, tv_in_dis)
+  num_rhs <- c("fu_month","fu_month_sqr")
+
+  form_denom <- as.formula(paste("dev_this_month ~", paste(den_rhs, collapse = " + ")))
+  form_num   <- as.formula(paste("dev_this_month ~", paste(num_rhs, collapse = " + ")))
+
+  arm_results <- vector("list", length(ARMS))
+
+  for (i in seq_along(ARMS)) {
+    a <- ARMS[i]
+
+    dat_arm <- both[arm == a &
+                      fu_month >= 1L &
+                      fu_month <= pmin(k_stop_dev, a)]
+
+    dat_arm <- dat_arm[, .SD[cumsum(dev_this_month) <= 1L],
+                       by = kojin_id]
+
+    if (nrow(dat_arm) == 0L || dat_arm[, sum(dev_this_month) ] == 0L) {
+      dat_arm[, `:=`(
+        phat_denom = NA_real_, phat_num = NA_real_,
+        Gdev_denom = NA_real_, Gdev_num = NA_real_,
+        sw_dev     = 1
+      )]
+    } else {
+      fit_denom <- glm(form_denom, family = binomial(),
+                       data = dat_arm, weights = sw_dis)
+      fit_num   <- glm(form_num,   family = binomial(),
+                       data = dat_arm, weights = sw_dis)
+
+      dat_arm[, phat_denom := predict(fit_denom, newdata = .SD, type = "response")]
+      dat_arm[, phat_num   := predict(fit_num,   newdata = .SD, type = "response")]
+
+      setorder(dat_arm, kojin_id, fu_month)
+      dat_arm[, Gdev_denom := cumprod(1 - clip_prob(phat_denom)), by = kojin_id]
+      dat_arm[, Gdev_num   := cumprod(1 - clip_prob(phat_num)),   by = kojin_id]
+      dat_arm[, sw_dev     := Gdev_num / pmax(Gdev_denom, 1e-12)]
+    }
+
+    arm_results[[i]] <- dat_arm
+  }
+
+  dev_w_all <- rbindlist(arm_results, use.names = TRUE, fill = TRUE)
+
+  both_full <- merge(
+    both_full,
+    dev_w_all[, .(kojin_id, arm, fu_month, sw_dev)],
+    by = c("kojin_id", "arm", "fu_month"),
+    all.x = TRUE
+  )
+
+  both_full[, sw_dev := {
+    v <- sw_dev
+    v[fu_month > k_stop_dev] <- NA_real_
+    nafill(v, type = "locf")
+  }, by = .(kojin_id, arm)]
+
+  both_full[is.na(sw_dev), sw_dev := 1]
+
+
+  
+  both <- both_full
+
+  both[, comp_event_this_month := as.integer(
+    (fu_month == out_m) |
+      (fu_month == death_m & (is.na(out_m) | death_m < out_m))
+  )]
+  both[, sw_total := sw_dev * sw_dis]
+
+  setDT(both)
+  setorder(both, kojin_id, arm, fu_month)
+
+  both_fit <- both[
+    fu_month >= 1L & fu_month <= MAX_FU &
+      (is.na(death_m)         | fu_month <= death_m) &
+      (is.na(out_m)           | fu_month <= out_m) &
+      (is.na(disenroll_index) | fu_month <= disenroll_index) &
+      (!is.finite(first_dev_k) | fu_month <= first_dev_k)
+  ]
+
+  if (TRUNCATE_WEIGHTS) {
+    caps <- both_fit[
+      ,
+      .(cap_hi = as.numeric(quantile(sw_total, probs = TRUNC_P, na.rm = TRUE))),
+      by = arm
+    ]
+
+    both_fit <- caps[both_fit, on = "arm"]
+    both_fit[, sw_total_used := pmin(sw_total, cap_hi)]
+    both_fit[, cap_hi := NULL]
+  } else {
+    both_fit[, sw_total_used := sw_total]
+  }
+  both_fit[, sw_total_used := pmax(sw_total_used, 1e-12)]
+
+  both_fit[is.na(comp_event_this_month), comp_event_this_month := 0L]
+
+  dat_sub <- boot_dat[, .(kojin_id, elig_glp1, sex_code, cfi_6m_cat, age_years)]
+  dat_sub[, glp1_injection_6m := ifelse(elig_glp1 == 1, 0L, 1L)]
+  dat_sub[, female            := ifelse(sex_code == 2, 1L, 0L)]
+  dat_sub[, age75             := ifelse(age_years >= 75, "ge75", "lt75")]
+  dat_sub <- dat_sub[, .(kojin_id, glp1_injection_6m, female, cfi_6m_cat, age75)]
+
+setDT(both_fit)
+setDT(dat_sub)
+setkey(dat_sub, kojin_id)
+both_fit <- dat_sub[both_fit, on = "kojin_id"]
+
+
+
+  get_km_grid_comp_bs <- function(df, arms = ARMS, max_fu = MAX_FU) {
+    if (!nrow(df)) return(NULL)
+
+    df[is.na(comp_event_this_month), comp_event_this_month := 0L]
+
+    km_dat <- df[
+      fu_month >= 1L & fu_month <= max_fu,
+      .(
+        time   = max(fu_month),
+        status = as.integer(comp_event_this_month[.N] == 1L),
+        wt     = sw_total_used[.N]
+      ),
+      by = .(kojin_id, arm)
+    ]
+
+    km_list <- lapply(arms, function(a) {
+      d <- km_dat[arm == a]
+      if (!nrow(d)) return(NULL)
+
+      fit <- survfit(Surv(time, status) ~ 1, data = d, weights = wt)
+      s   <- summary(fit, times = 1:max_fu)
+
+      data.table(
+        fu_month = s$time,
+        surv     = s$surv,
+        cumrisk  = 1 - s$surv,
+        arm      = a
+      )
+    })
+
+    rbindlist(km_list, use.names = TRUE)
+  }
+
+  g_all <- get_km_grid_comp_bs(both_fit); if (!is.null(g_all)) g_all[, subgroup := "overall"]
+  g_fem <- get_km_grid_comp_bs(both_fit[female == 1L]); if (!is.null(g_fem)) g_fem[, subgroup := "female"]
+  g_mal <- get_km_grid_comp_bs(both_fit[female == 0L]); if (!is.null(g_mal)) g_mal[, subgroup := "male"]
+  g_inj_yes <- get_km_grid_comp_bs(both_fit[glp1_injection_6m == 1L]); if (!is.null(g_inj_yes)) g_inj_yes[, subgroup := "glp1inj6m_yes"]
+  g_inj_no <- get_km_grid_comp_bs(both_fit[glp1_injection_6m == 0L]); if (!is.null(g_inj_no)) g_inj_no[, subgroup := "glp1inj6m_no"]
+  g_robust <- get_km_grid_comp_bs(both_fit[cfi_6m_cat == "robust"]); if (!is.null(g_robust)) g_robust[, subgroup := "robust"]
+  g_frail <- get_km_grid_comp_bs(both_fit[cfi_6m_cat == "frail"]); if (!is.null(g_frail)) g_frail[, subgroup := "frail"]
+  g_prefrail      <- get_km_grid_comp_bs(both_fit[cfi_6m_cat == "prefrail"]); if (!is.null(g_prefrail)) g_prefrail[, subgroup := "prefrail"]
+  g_age_lt75 <- get_km_grid_comp_bs(both_fit[age75 == "lt75"]); if (!is.null(g_age_lt75)) g_age_lt75[, subgroup := "age_lt75"]
+  g_age_ge75 <- get_km_grid_comp_bs(both_fit[age75 == "ge75"]); if (!is.null(g_age_ge75)) g_age_ge75[, subgroup := "age_ge75"]
+  
+
+  grid_comp <- rbindlist(
+    list(g_all, g_fem, g_mal, g_inj_yes, g_inj_no, g_robust, g_frail, g_prefrail,
+         g_age_lt75, g_age_ge75),
+    use.names = TRUE,
+    fill = TRUE
+  )
+
+  grid_comp[, boot := b]
+  grid_comp[]
+}
+
+```
+
+
+
+## 8. Bootstrap implementation
+```{r}
+library(parallel)
+library(doParallel)
+library(foreach)
+library(data.table)
+
+TRUNCATE_WEIGHTS <- TRUE      
+TRUNC_P          <- 0.999     
+
+trunc_label <- if (TRUNCATE_WEIGHTS) "trunc99_9" else "notrunc"
+B <- 1000
+
+data.table::setDTthreads(1L)
+cores_use <- 10L
+cl <- makeCluster(cores_use)
+
+clusterEvalQ(cl, {
+  library(data.table)
+  data.table::setDTthreads(1L)
+  library(dplyr)
+  library(survival)
+  NULL
+})
+
+clusterExport(
+  cl,
+  varlist = c(
+    "one_bootstrap",
+    "ARMS", "MAX_FU", "MAX_FU_DEV",
+    "TV_BASES", "clip_prob",
+    "panel0", "dat0", "id_vec", "n_id",
+    "TRUNCATE_WEIGHTS", "TRUNC_P"
+  ),
+  envir = environment()
+)
+
+registerDoParallel(cl)
+
+set.seed(123) 
+
+boot_list <- foreach(
+  b = 1:B,
+  .combine = "c",         
+  .inorder = FALSE        
+) %dopar% {
+  list(one_bootstrap(b))  
+}
+
+stopCluster(cl)
+
+boot_all <- data.table::rbindlist(boot_list, use.names = TRUE, fill = TRUE)
+
+ci_curve <- boot_all[
+  ,
+  .(
+    cumrisk_mean = mean(cumrisk, na.rm = TRUE),
+    cumrisk_lo   = quantile(cumrisk, 0.025, na.rm = TRUE),
+    cumrisk_hi   = quantile(cumrisk, 0.975, na.rm = TRUE)
+  ),
+  by = .(subgroup, arm, fu_month)
+][order(subgroup, arm, fu_month)]
+
+fwrite(
+  boot_all,
+  sprintf(
+    "output/composite_boot_all_%s.csv",
+    trunc_label
+  )
+)
+
+fwrite(
+  ci_curve,
+  sprintf(
+    "output/composite_ci_curve_%s.csv",
+    trunc_label
+  )
+)
+
+```
+
+
+## 9. CI plot
+```{r}
+
+library(data.table)
+library(ggplot2)
+library(patchwork)
+
+setDT(ci_curve)
+setDT(grid_comp_all)
+setDT(grid_comp_female)
+setDT(grid_comp_male)
+setDT(grid_comp_glp1inj6m_yes)
+setDT(grid_comp_glp1inj6m_no)
+setDT(grid_comp_glp1inj6m_no)
+setDT(both_fit)
+setDT(grid_comp_robust)
+setDT(grid_comp_frail)
+setDT(grid_comp_prefrail)
+setDT(grid_comp_age_lt75)
+setDT(grid_comp_age_ge75)
+
+
+
+make_ci_subplot_comp <- function(grid_point,
+                                 subgroup_name,
+                                 both_fit_sub,
+                                 file_suffix,
+                                 max_fu = MAX_FU) {
+  if (!nrow(grid_point) || !nrow(both_fit_sub)) { ... }
+
+  ci_sub <- ci_curve[subgroup == subgroup_name]
+  if (!nrow(ci_sub)) { ... }
+
+  grid_point0 <- grid_point[order(arm, fu_month)]
+
+  ci0 <- ci_sub[fu_month == 1,
+                .(subgroup,
+                  arm,
+                  fu_month     = 0L,
+                  cumrisk_mean = 0,
+                  cumrisk_lo   = 0,
+                  cumrisk_hi   = 0)]
+  ci_sub0 <- rbind(ci_sub, ci0)[order(arm, fu_month)]
+
+  plot_dat <- merge(
+    grid_point0[, .(arm, fu_month, cumrisk)],
+    ci_sub0[, .(arm, fu_month, cumrisk_lo, cumrisk_hi)],
+    by = c("arm", "fu_month"),
+    all.x = TRUE
+  )
+
+  risk12 <- ci_sub[fu_month == 12, .(arm, cumrisk_mean, cumrisk_lo, cumrisk_hi)][order(arm)]
+  risk24 <- ci_sub[fu_month == 24, .(arm, cumrisk_mean, cumrisk_lo, cumrisk_hi)][order(arm)]
+
+  cat("\n====", subgroup_name, "====\n")
+  cat("12-month composite risk (per arm):\n"); print(risk12)
+  cat("24-month composite risk (per arm):\n"); print(risk24)
+
+  fill_cols  <- c("0" = "#FFE97F",
+                  "3" = "#AFC6FF",
+                  "6" = "#B7E3A1",
+                  "12"= "#F7A6A6")
+
+  line_cols  <- c("0" = "#D4AA00",
+                  "3" = "#6D9EEB",
+                  "6" = "#6AA84F",
+                  "12"= "#E06666")
+
+  linetypes <- c("0" = "solid",
+                 "3" = "dashed",
+                 "6" = "dotdash",
+                 "12"= "twodash")
+
+  p_main <- ggplot() +
+    geom_ribbon(
+      data = plot_dat,
+      aes(
+        x = fu_month,
+        ymin = cumrisk_lo,
+        ymax = cumrisk_hi,
+        fill = factor(arm),
+        group = arm
+      ),
+      alpha = 0.6,
+      color = NA
+    ) +
+    geom_line(
+      data = plot_dat,
+      aes(
+        x = fu_month,
+        y = cumrisk,
+        color = factor(arm),
+        linetype = factor(arm),
+        group = arm
+      ),
+      linewidth = 1
+    ) +
+    geom_point(
+      data = plot_dat,
+      aes(
+        x = fu_month,
+        y = cumrisk,
+        color = factor(arm),
+        group = arm
+      ),
+      size = 1.2
+    ) +
+    scale_x_continuous(breaks = 0:max_fu) +
+    scale_fill_manual(values = fill_cols) +
+    scale_color_manual(values = line_cols) +
+    scale_linetype_manual(values = linetypes) +
+    labs(
+      x        = "Follow-up month",
+      y        = "Cumulative incidence (CVD inpatient OR death)",
+      color    = "Arm",
+      fill     = "Arm",
+      linetype = "Arm",
+      title    = paste0(
+        "Weighted KM: 24-month cumulative incidence (composite) with 95% CI – ",
+        subgroup_name
+      )
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title  = element_text(hjust = 0.5),
+      axis.text.x = element_text(angle = 0, vjust = 0.5)
+    )
+
+  risk_tab <- both_fit_sub[
+    fu_month >= 1 & fu_month <= max_fu,
+    .(n_risk = uniqueN(kojin_id)),
+    by = .(arm, fu_month)
+  ]
+
+  risk0 <- both_fit_sub[
+    fu_month >= 1 & fu_month <= max_fu,
+    .(n_risk = uniqueN(kojin_id)),
+    by = arm
+  ][
+    , fu_month := 0L][]
+
+  risk_tab <- rbind(risk_tab, risk0, use.names = TRUE)[order(arm, fu_month)]
+
+  p_risk <- ggplot(risk_tab, aes(x = fu_month, y = factor(arm))) +
+    geom_text(aes(label = n_risk), size = 3) +
+    scale_x_continuous(breaks = 0:max_fu) +
+    labs(x = "Follow-up month", y = "Arm") +
+    theme_minimal() +
+    theme(
+      plot.margin   = margin(t = 0, r = 5, b = 5, l = 5),
+      axis.text.x   = element_text(angle = 0, vjust = 0.5),
+      legend.position = "none"
+    )
+
+  p_combined <- p_main / p_risk + plot_layout(heights = c(3, 1))
+
+  png(
+  filename = sprintf(
+    "output/km_cuminc_bootci_composite_%s_%s.png",
+    trunc_label, file_suffix
+  ),
+  width  = 6000,
+  height = 4000,
+  res    = 600
+)
+
+  print(p_combined)
+  dev.off()
+
+  invisible(list(plot_dat = plot_dat,
+                 risk12 = risk12,
+                 risk24 = risk24))
+}
+
+
+res_overall <- make_ci_subplot_comp(
+  grid_point    = grid_comp_all,
+  subgroup_name = "overall",
+  both_fit_sub  = both_fit,
+  file_suffix   = "overall"
+)
+
+
+res_female <- make_ci_subplot_comp(
+  grid_point    = grid_comp_female,
+  subgroup_name = "female",
+  both_fit_sub  = both_fit[female == 1],
+  file_suffix   = "female"
+)
+
+res_male <- make_ci_subplot_comp(
+  grid_point    = grid_comp_male,
+  subgroup_name = "male",
+  both_fit_sub  = both_fit[female == 0],
+  file_suffix   = "male"
+)
+
+res_glp1_6m_yes <- make_ci_subplot_comp(
+  grid_point    = grid_comp_glp1inj6m_yes,
+  subgroup_name = "glp1inj6m_yes",
+  both_fit_sub  = both_fit[glp1_injection_6m == 1],
+  file_suffix   = "glp1inj6m_yes"
+)
+
+res_glp1_6m_no <- make_ci_subplot_comp(
+  grid_point    = grid_comp_glp1inj6m_no,
+  subgroup_name = "glp1inj6m_no",
+  both_fit_sub  = both_fit[glp1_injection_6m == 0],
+  file_suffix   = "glp1inj6m_no"
+)
+
+res_robust <- make_ci_subplot_comp(
+  grid_point    = grid_comp_robust,
+  subgroup_name = "robust",
+  both_fit_sub  = both_fit[cfi_6m_cat == "robust"],
+  file_suffix   = "robust"
+)
+
+res_frail <- make_ci_subplot_comp(
+  grid_point    = grid_comp_frail,
+  subgroup_name = "frail",
+  both_fit_sub  = both_fit[cfi_6m_cat == "frail"],
+  file_suffix   = "frail"
+)
+
+res_prefrail <- make_ci_subplot_comp(
+  grid_point    = grid_comp_prefrail,
+  subgroup_name = "prefrail",
+  both_fit_sub  = both_fit[cfi_6m_cat == "prefrail"],
+  file_suffix   = "prefrail"
+)
+
+res_age_lt75 <- make_ci_subplot_comp(
+  grid_point    = grid_comp_age_lt75,
+  subgroup_name = "age_lt75",
+  both_fit_sub  = both_fit[age75 == "lt75"],
+  file_suffix   = "age_lt75"
+)
+
+res_age_ge75 <- make_ci_subplot_comp(
+  grid_point    = grid_comp_age_ge75,
+  subgroup_name = "age_ge75",
+  both_fit_sub  = both_fit[age75 == "ge75"],
+  file_suffix   = "age_ge75"
+)
+
+```
+
+
+## 10. RD/RR
+```{r}
+library(data.table)
+
+setDT(boot_all)
+
+boot_sel <- boot_all[
+  fu_month %in% c(12L, 24L) &
+    arm %in% ARMS &
+    !is.na(cumrisk)
+]
+
+boot_wide <- dcast(
+  boot_sel,
+  boot + subgroup + fu_month ~ arm,
+  value.var = "cumrisk"
+)
+
+boot_wide[, r0_safe := pmax(`0`, 1e-8)]
+
+boot_wide[
+  ,
+  `:=`(
+    rd3  = `3`  - `0`,
+    rd6  = `6`  - `0`,
+    rd12 = `12` - `0`,
+
+    rr3  = `3`  / r0_safe,
+    rr6  = `6`  / r0_safe,
+    rr12 = `12` / r0_safe
+  )
+]
+
+boot_wide[
+  ,
+  `:=`(
+    logrr3  = log(rr3),
+    logrr6  = log(rr6),
+    logrr12 = log(rr12)
+  )
+]
+
+rd_rr_summary <- boot_wide[
+  ,
+  .(
+    rd3_mean = mean(rd3, na.rm = TRUE),
+    rd3_lo   = quantile(rd3, 0.025, na.rm = TRUE),
+    rd3_hi   = quantile(rd3, 0.975, na.rm = TRUE),
+
+    rd6_mean = mean(rd6, na.rm = TRUE),
+    rd6_lo   = quantile(rd6, 0.025, na.rm = TRUE),
+    rd6_hi   = quantile(rd6, 0.975, na.rm = TRUE),
+
+    rd12_mean = mean(rd12, na.rm = TRUE),
+    rd12_lo   = quantile(rd12, 0.025, na.rm = TRUE),
+    rd12_hi   = quantile(rd12, 0.975, na.rm = TRUE),
+
+    rr3_mean = mean(rr3, na.rm = TRUE),
+    rr3_lo   = exp(quantile(logrr3, 0.025, na.rm = TRUE)),
+    rr3_hi   = exp(quantile(logrr3, 0.975, na.rm = TRUE)),
+
+    rr6_mean = mean(rr6, na.rm = TRUE),
+    rr6_lo   = exp(quantile(logrr6, 0.025, na.rm = TRUE)),
+    rr6_hi   = exp(quantile(logrr6, 0.975, na.rm = TRUE)),
+
+    rr12_mean = mean(rr12, na.rm = TRUE),
+    rr12_lo   = exp(quantile(logrr12, 0.025, na.rm = TRUE)),
+    rr12_hi   = exp(quantile(logrr12, 0.975, na.rm = TRUE))
+  ),
+  by = .(subgroup, fu_month)
+][order(subgroup, fu_month)]
+
+fwrite(
+  rd_rr_summary,
+  sprintf(
+    "output/composite_rd_rr_%s.csv",
+    trunc_label
+  )
+)
+
+```
+
+
+
