@@ -33,6 +33,17 @@ library(survey)
 
 ## This RMD provides code for (1) identification of discontinuation and create KM plot, (2) create table one, (3) censoring model, (4) cloning and treatment deviation model, (5) risk estimation for composite outcome via bootstrapping
 
+## Updated (Dec 2026): how the weights are built and applied in sections 4 to 7.
+## The changed lines are marked "Updated (Dec 2026)". Covariates, strategies and contrasts are unchanged.
+##  - A person-month k carries the weight of months 1..k-1 (1 in month 1). An outcome in the month of
+##    disenrollment or deviation counts as an outcome, so being in the risk set of month k only
+##    requires being uncensored at the end of month k-1.
+##  - The weighted Kaplan-Meier estimator counts every person-month with its own weight
+##    (before: one weight per clone, the weight of its last month).
+##  - The weight models use the months in which censoring can happen: the deviation model stops at
+##    the month of deviation (before: the later months were kept as non-events), and both models
+##    leave out the month of the outcome or death.
+
 ```
 
 
@@ -400,6 +411,10 @@ panel[, dis_this_month := as.integer(
 
 dis_data <- panel[, .SD[cumsum(dis_this_month) <= 1L & fu_month <= k_stop_dis], by = kojin_id]
 
+# Updated (Dec 2026): the month of the outcome or death is left out of the model.
+# An outcome in the month of disenrollment counts as an outcome, so no censoring can happen in that month.
+dis_data <- dis_data[(is.na(out_m) | fu_month < out_m) & (is.na(death_m) | fu_month < death_m)]
+
 sum((dis_data$disenroll_index==dis_data$out_m | dis_data$disenroll_index==dis_data$death_m) & 
       dis_data$fu_month ==dis_data$k_stop_dis & 
       dis_data$dis_this_month==1, na.rm = T)
@@ -466,7 +481,11 @@ both <- rbindlist(
   use.names = TRUE, fill = TRUE
 )
 
-both <- merge(both, dis_data[, .(kojin_id, fu_month, sw_dis)], by = c("kojin_id","fu_month"), all.x = TRUE)
+# Updated (Dec 2026): the weight is lagged by one month. sw_dis of month k is the product over
+# months 1..k-1 (1 in month 1), because the outcome of month k is observed for everyone still
+# enrolled at the end of month k-1.
+both <- merge(both, dis_data[, .(kojin_id, fu_month = fu_month + 1L, sw_dis)], by = c("kojin_id","fu_month"), all.x = TRUE)
+both[fu_month == 1L, sw_dis := 1]
 fwrite(both, "data/panel_disenroll_weight.csv")
 
 ```
@@ -584,7 +603,12 @@ for (i in seq_along(ARMS)) {
   a <- ARMS[i]
 
   dat_arm <- dev_base[arm == a & fu_month >= 1L & fu_month <= pmin(k_stop_dev, a)]
-  dat_arm <- dat_arm[, .SD[cumsum(dev_this_month) <= 1L], by = kojin_id]
+  # Updated (Dec 2026): months in which the clone is still on treatment (up to and including the
+  # month of deviation), without the month of the outcome or death.
+  # Before, the months after the deviation were kept in the model as non-events.
+  dat_arm <- dat_arm[(!is.finite(first_dev_k) | fu_month <= first_dev_k) &
+                       (is.na(out_m) | fu_month < out_m) &
+                       (is.na(death_m) | fu_month < death_m)]
 
   if (nrow(dat_arm) == 0L || dat_arm[, sum(dev_this_month)] == 0L) {
     dat_arm[, `:=`(phat_denom = NA_real_, phat_num = NA_real_,
@@ -639,18 +663,16 @@ for (i in seq_along(ARMS)) {
 }
 
 dev_w_all <- rbindlist(arm_results, use.names = TRUE, fill = TRUE)
+# Updated (Dec 2026): lagged by one month, as sw_dis. sw_dev of month k is the product over the
+# decisions of months 1..k-1 (1 in month 1). After the last month with a decision it stays constant.
 both_full <- merge(
   both_full,
-  dev_w_all[, .(kojin_id, arm, fu_month, sw_dev)],
+  dev_w_all[, .(kojin_id, arm, fu_month = fu_month + 1L, sw_dev)],
   by = c("kojin_id","arm","fu_month"),
   all.x = TRUE
 )
 
-both_full[, sw_dev := {
-  v <- sw_dev
-  v[fu_month > k_stop_dev] <- NA_real_
-  nafill(v, type = "locf")
-}, by = .(kojin_id, arm)]
+both_full[, sw_dev := nafill(sw_dev, type = "locf"), by = .(kojin_id, arm)]
 
 both_full[is.na(sw_dev), sw_dev := 1]
 
@@ -727,26 +749,28 @@ get_km_grid_comp <- function(df, arms = ARMS, max_fu = MAX_FU) {
 
   df[is.na(comp_event_this_month), comp_event_this_month := 0L]
 
+  # Updated (Dec 2026): weighted Kaplan-Meier from the monthly weighted counts. Every person-month
+  # is counted with its own weight: hazard of month k = weighted events / weighted risk set of month k.
+  # Before, each clone had one row and one weight (the weight of its last month) for all its months.
+  # With weights that are constant within clone this equals survfit(Surv(time, status) ~ 1, weights = wt).
   km_dat <- df[
     fu_month >= 1L & fu_month <= max_fu,
     .(
-      time   = max(fu_month),
-      status = as.integer(comp_event_this_month[.N] == 1L),
-      wt     = sw_total_used[.N]
+      n_w = sum(sw_total_used),
+      d_w = sum(sw_total_used * comp_event_this_month)
     ),
-    by = .(kojin_id, arm)
+    by = .(arm, fu_month)
   ]
 
   km_list <- lapply(arms, function(a) {
-    d <- km_dat[arm == a]
+    d <- km_dat[arm == a][order(fu_month)]
     if (!nrow(d)) return(NULL)
-    fit <- survfit(Surv(time, status) ~ 1, data = d, weights = wt)
-    s   <- summary(fit, times = 1:max_fu)
+    surv <- cumprod(1 - d$d_w / d$n_w)
 
     data.table(
-      fu_month = s$time,
-      surv     = s$surv,
-      cumrisk  = 1 - s$surv,
+      fu_month = d$fu_month,
+      surv     = surv,
+      cumrisk  = 1 - surv,
       arm      = a
     )
   })
@@ -954,6 +978,9 @@ one_bootstrap <- function(b) {
     by = kojin_id
   ]
 
+  # Updated (Dec 2026): the month of the outcome or death is left out of the model (as in section 4)
+  dis_data <- dis_data[(is.na(out_m) | fu_month < out_m) & (is.na(death_m) | fu_month < death_m)]
+
   dat <- dat[, ..dat_keep_cols]
   dat[, age_years_sq := age_years^2]
   dat[, female      := ifelse(sex_code == 2, 1L, 0L)]
@@ -1006,12 +1033,14 @@ one_bootstrap <- function(b) {
     use.names = TRUE, fill = TRUE
   )
 
+  # Updated (Dec 2026): sw_dis of month k = product over months 1..k-1, 1 in month 1 (as in section 4)
   both <- merge(
     both,
-    dis_data[, .(kojin_id, fu_month, sw_dis)],
+    dis_data[, .(kojin_id, fu_month = fu_month + 1L, sw_dis)],
     by = c("kojin_id", "fu_month"),
     all.x = TRUE
   )
+  both[fu_month == 1L, sw_dis := 1]
 
   both[, k_stop_dev := pmin(
     disenroll_index,
@@ -1088,8 +1117,10 @@ one_bootstrap <- function(b) {
                       fu_month >= 1L &
                       fu_month <= pmin(k_stop_dev, a)]
 
-    dat_arm <- dat_arm[, .SD[cumsum(dev_this_month) <= 1L],
-                       by = kojin_id]
+    # Updated (Dec 2026): months still on treatment, without the month of the outcome or death (as in section 5)
+    dat_arm <- dat_arm[(!is.finite(first_dev_k) | fu_month <= first_dev_k) &
+                         (is.na(out_m) | fu_month < out_m) &
+                         (is.na(death_m) | fu_month < death_m)]
 
     if (nrow(dat_arm) == 0L || dat_arm[, sum(dev_this_month) ] == 0L) {
       dat_arm[, `:=`(
@@ -1117,18 +1148,15 @@ one_bootstrap <- function(b) {
 
   dev_w_all <- rbindlist(arm_results, use.names = TRUE, fill = TRUE)
 
+  # Updated (Dec 2026): sw_dev of month k = product over months 1..k-1, 1 in month 1 (as in section 5)
   both_full <- merge(
     both_full,
-    dev_w_all[, .(kojin_id, arm, fu_month, sw_dev)],
+    dev_w_all[, .(kojin_id, arm, fu_month = fu_month + 1L, sw_dev)],
     by = c("kojin_id", "arm", "fu_month"),
     all.x = TRUE
   )
 
-  both_full[, sw_dev := {
-    v <- sw_dev
-    v[fu_month > k_stop_dev] <- NA_real_
-    nafill(v, type = "locf")
-  }, by = .(kojin_id, arm)]
+  both_full[, sw_dev := nafill(sw_dev, type = "locf"), by = .(kojin_id, arm)]
 
   both_full[is.na(sw_dev), sw_dev := 1]
 
@@ -1188,27 +1216,26 @@ both_fit <- dat_sub[both_fit, on = "kojin_id"]
 
     df[is.na(comp_event_this_month), comp_event_this_month := 0L]
 
+    # Updated (Dec 2026): weighted Kaplan-Meier from the monthly weighted counts (as in section 6)
     km_dat <- df[
       fu_month >= 1L & fu_month <= max_fu,
       .(
-        time   = max(fu_month),
-        status = as.integer(comp_event_this_month[.N] == 1L),
-        wt     = sw_total_used[.N]
+        n_w = sum(sw_total_used),
+        d_w = sum(sw_total_used * comp_event_this_month)
       ),
-      by = .(kojin_id, arm)
+      by = .(arm, fu_month)
     ]
 
     km_list <- lapply(arms, function(a) {
-      d <- km_dat[arm == a]
+      d <- km_dat[arm == a][order(fu_month)]
       if (!nrow(d)) return(NULL)
 
-      fit <- survfit(Surv(time, status) ~ 1, data = d, weights = wt)
-      s   <- summary(fit, times = 1:max_fu)
+      surv <- cumprod(1 - d$d_w / d$n_w)
 
       data.table(
-        fu_month = s$time,
-        surv     = s$surv,
-        cumrisk  = 1 - s$surv,
+        fu_month = d$fu_month,
+        surv     = surv,
+        cumrisk  = 1 - surv,
         arm      = a
       )
     })
